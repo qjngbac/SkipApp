@@ -199,6 +199,44 @@
             </LinearLayout>
         </LinearLayout>
 
+        <LinearLayout
+            android:id="@+id/card_guide_visual"
+            android:visibility="gone"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="20dp"
+            android:background="@drawable/bg_card"
+            android:clickable="true"
+            android:focusable="true"
+            android:orientation="vertical"
+            android:padding="20dp">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="雷速图像兜底（实验） ›"
+                android:textColor="@color/text_title"
+                android:textSize="15sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/tv_visual_mode"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:text="已关闭 · 保持原来的节点跳过"
+                android:textColor="@color/primary_dark"
+                android:textSize="13sp" />
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:text="仅适配已提供的雷速圆环跳过画面。需从桌面进入雷速，6 秒内连续两帧确认后至多点击一次；正常跳过优先。建议先用仅识别模式查看运行诊断。\n使用本地截屏能力，图像不保存、不上传。关闭即可恢复原流程；实验识别仍可能漏判或误判。"
+                android:textColor="@color/text_sub"
+                android:textSize="12sp" />
+        </LinearLayout>
+
         <!-- 使用指南与说明卡片 -->
         <LinearLayout
             android:layout_width="match_parent"

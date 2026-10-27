@@ -15,8 +15,8 @@ android {
         applicationId = "com.antigravity.skipapp"
         minSdk = 24
         targetSdk = 35
-        versionCode = 20
-        versionName = "1.1.9"
+        versionCode = 34
+        versionName = "1.2.13"
 
 
 

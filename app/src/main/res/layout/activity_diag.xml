@@ -11,9 +11,43 @@
         android:padding="20dp">
 
         <TextView
+            android:id="@+id/tv_leisu_summary"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:background="@drawable/bg_card"
+            android:lineSpacingMultiplier="1.25"
+            android:padding="16dp"
+            android:textColor="@color/text_title"
+            android:textIsSelectable="true"
+            android:textSize="13sp" />
+
+        <ImageView
+            android:id="@+id/iv_leisu_preview"
+            android:layout_width="match_parent"
+            android:layout_height="160dp"
+            android:layout_marginTop="8dp"
+            android:background="@drawable/bg_card"
+            android:contentDescription="最近一次实际截屏的右上角预览，来源观察段见上方说明，仅在内存保留"
+            android:scaleType="fitCenter"
+            android:visibility="gone" />
+
+        <TextView
+            android:id="@+id/tv_leisu_log"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:background="@drawable/bg_card"
+            android:lineSpacingMultiplier="1.2"
+            android:padding="16dp"
+            android:textColor="@color/text_sub"
+            android:textIsSelectable="true"
+            android:textSize="12sp" />
+
+        <TextView
             android:id="@+id/tv_diag_summary"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:layout_marginTop="14dp"
             android:background="@drawable/bg_card"
             android:lineSpacingMultiplier="1.25"
             android:padding="16dp"

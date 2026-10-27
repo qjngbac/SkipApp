@@ -8,6 +8,7 @@ import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Path
 import android.graphics.Rect
+import android.graphics.Region
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -58,6 +59,10 @@ class SkipAccessibilityService : AccessibilityService() {
         // 这是"服务永不静默"的最后保证，因此不能停；但频率放长以兼顾功耗。
         private const val WATCHDOG_IDLE_INTERVAL_MS = 5000L
         private const val COOLDOWN_MS = 1500L
+        // 白名单静默入诊断环的最小间隔：桌面/systemui 事件量极大，全记会冲掉有用记录。
+        private const val IGNORED_LOG_INTERVAL_MS = 5000L
+        // 同一前台应用内允许的会话重开次数上限，防止广告层反复派发窗口事件把扫描无限续期。
+        private const val MAX_SESSIONS_PER_APP = 12
         // 最大递归深度
         private const val MAX_TRAVERSAL_DEPTH = 22
         // 最大扫描节点预算（因下半屏 60% 已剪枝，300 节点足够应对任意复杂开屏布局）
@@ -242,6 +247,34 @@ class SkipAccessibilityService : AccessibilityService() {
         const val R_TIMEOUT = 17
         const val R_WINDOW_DONE = 18
         const val R_WATCHDOG = 19
+        const val R_VISUAL_CAPTURE = 20
+        const val R_VISUAL_NO_MATCH = 21
+        const val R_VISUAL_FIRST = 22
+        const val R_VISUAL_OBSERVE = 23
+        const val R_VISUAL_CLICK = 24
+        const val R_VISUAL_NODE = 25
+        const val R_VISUAL_BLOCKED = 26
+        const val R_VISUAL_STALE = 27
+        const val R_VISUAL_ERROR = 28
+        const val R_VISUAL_EXPIRED = 29
+        const val R_VISUAL_CHANGED = 30
+        const val R_VISUAL_CANCELLED = 31
+        const val R_VISUAL_LEFT = 32
+        const val R_VISUAL_MODE = 33
+        const val R_SDM_NODE_REJECT = 34
+        const val R_VISUAL_ARMED = 35
+        const val R_VISUAL_PAUSED = 36
+        const val R_VISUAL_USED = 37
+        const val R_VISUAL_OFF = 38
+        const val R_VISUAL_EMPTY = 39
+        const val R_VISUAL_CAPTURE_LIMIT = 40
+        const val R_VISUAL_WINDOW_SOURCE = 41
+        const val R_VISUAL_SOURCE_REJECT = 42
+        const val R_VISUAL_RESUMED = 43
+        const val R_VISUAL_REJECTED_HINT = 44
+        const val R_VISUAL_OCCLUDED = 45
+        const val R_VISUAL_PENDING = 46
+        private const val LEISU_SDM_SKIP_ID = "com.leisu.sports:id/sdm_myoffer_splash_skip_area"
 
         @JvmField val diagCode = IntArray(DIAG_SLOTS)
         @JvmField val diagPkg = arrayOfNulls<String>(DIAG_SLOTS)
@@ -257,8 +290,16 @@ class SkipAccessibilityService : AccessibilityService() {
         const val C_REFRESH_FAIL = 5
         const val C_SESSIONS = 6
         const val C_IGNORED = 7
-        const val C_COUNTERS = 8
+        const val C_VISUAL_CAPTURES = 8
+        const val C_VISUAL_MATCHES = 9
+        const val C_VISUAL_CLICKS = 10
+        const val C_COUNTERS = 11
         @JvmField val diagCounters = IntArray(C_COUNTERS)
+        @JvmField var diagVisualMillis = 0L
+        @JvmField var diagVisualError = 0
+        @JvmField var diagVisualStage = 0
+        @JvmField var diagVisualWidth = 0
+        @JvmField var diagVisualHeight = 0
         @JvmField var diagReject = 0
         @JvmField var diagTargetId: String? = null
         @JvmField var diagTargetText: CharSequence? = null
@@ -280,6 +321,7 @@ class SkipAccessibilityService : AccessibilityService() {
             diagCode[diagCursor] = reason
             diagPkg[diagCursor] = pkg
             diagTime[diagCursor] = SystemClock.elapsedRealtime()
+            LeisuDiagnostics.record(reason, pkg, diagTime[diagCursor])
             diagCursor = (diagCursor + 1) % DIAG_SLOTS
         }
 
@@ -288,6 +330,11 @@ class SkipAccessibilityService : AccessibilityService() {
             diagPkg.fill(null)
             diagTime.fill(0L)
             diagCounters.fill(0)
+            diagVisualMillis = 0L
+            diagVisualError = 0
+            diagVisualStage = 0
+            diagVisualWidth = 0
+            diagVisualHeight = 0
             diagCursor = 0
             diagReject = 0
             diagTargetId = null
@@ -301,6 +348,7 @@ class SkipAccessibilityService : AccessibilityService() {
             diagNearState = 0
             diagNearRect.fill(0)
             diagNearWin.fill(0)
+            LeisuDiagnostics.clear()
         }
     }
 
@@ -308,6 +356,7 @@ class SkipAccessibilityService : AccessibilityService() {
     private var currentWindowClassName: CharSequence = ""
     private var currentWindowId = -1
     private var appEnterTime = 0L
+    private var appSessionCount = 0
     private var lastSkipTime = 0L
     private var lastScanTime = 0L
     private var visitBudget = 0
@@ -321,6 +370,7 @@ class SkipAccessibilityService : AccessibilityService() {
     private var watchdogUntil = 0L
     // 看门狗需要连续两次看到同一个新窗口 id 才认定为新会话，用于识破 windowId 抖动。
     private var pendingWatchdogWindowId = -1
+    private var lastIgnoredLoggedAt = 0L
     private var suspended = false
     private var hasAdContext = false
     private var gestureTarget: AccessibilityNodeInfo? = null
@@ -335,7 +385,21 @@ class SkipAccessibilityService : AccessibilityService() {
     private var bestCandidateNode: AccessibilityNodeInfo? = null
     private var bestCandidateArea = Int.MAX_VALUE
     private val gesturePath = Path()
+    // 拼合"分裂标签"用，复用同一个实例，避免热路径分配。
+    private val compositeLabel = StringBuilder(16)
     private val handler = Handler(Looper.getMainLooper())
+    private var visualFallback: LeisuVisualFallback? = null
+    private val visualNodeRect = Rect()
+    private val visualCaptureRect = Rect()
+    private val visualOverlayRect = Rect()
+    private val visualOverlayRegion = Region()
+    private var visualRejectedHint = false
+    private var visualHintFingerprint = Long.MIN_VALUE
+    var visualGateReason = R_VISUAL_BLOCKED
+        private set
+    private var visualVisitBudget = 0
+    var visualTreeFingerprint = 0L
+        private set
     private var pendingGesture: GestureDescription? = null
     private var gestureStartedAt = 0L
     private var gestureWindowId = -1
@@ -344,7 +408,8 @@ class SkipAccessibilityService : AccessibilityService() {
         override fun run() {
             try {
                 if (!isConnected || !canInteract()) {
-                    resetSession()
+                    if (isConnected) visualFallback?.pauseForSystem()
+                    resetSession(isConnected && visualFallback?.retainingSystemPause == true)
                     suspended = true
                     return
                 }
@@ -370,12 +435,14 @@ class SkipAccessibilityService : AccessibilityService() {
                         // 现在 isCurrentRoot 只比包名（窗口抖动由 scanWindow 重绑，不走这条路），
                         // 因此本分支只代表"前台换了一个应用"：立即用当前根重建会话并继续复查。
                         val rootPkg = root.packageName?.toString()
+                        if (rootPkg != null) LeisuDiagnostics.observeRoot(rootPkg, root.windowId, now)
                         if (rootPkg != null &&
                             !IGNORED_PACKAGES.contains(rootPkg) && !SYSTEM_SECURITY_PACKAGES.contains(rootPkg)) {
                             beginWindow(rootPkg, root.windowId, root.className ?: "", now)
                             scanWindow(root, now)
                         } else {
-                            resetSession()
+                            if (rootPkg != null) visualFallback?.foregroundChanged(rootPkg)
+                            resetSession(visualFallback?.retainingSystemPause == true)
                         }
                         return
                     }
@@ -417,6 +484,8 @@ class SkipAccessibilityService : AccessibilityService() {
                 }
                 try {
                     val rootPkg = root.packageName?.toString()
+                    if (rootPkg != null) LeisuDiagnostics.observeRoot(rootPkg, root.windowId, now)
+                    if (rootPkg != null) visualFallback?.foregroundChanged(rootPkg)
                     if (rootPkg == null || IGNORED_PACKAGES.contains(rootPkg) ||
                         SYSTEM_SECURITY_PACKAGES.contains(rootPkg)) {
                         scheduleWatchdog()
@@ -496,6 +565,9 @@ class SkipAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        LeisuDiagnostics.leave()
+        visualFallback?.close()
+        visualFallback = null
         powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager
         keyguardManager = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
         DiagStore.init(applicationContext)
@@ -505,6 +577,7 @@ class SkipAccessibilityService : AccessibilityService() {
         refreshScreenMetrics()
         isConnected = true
         instance = this
+        if (Build.VERSION.SDK_INT >= 30) visualFallback = LeisuVisualFallback(this, handler)
         Log.i(TAG, "无障碍服务已连接")
     }
 
@@ -542,7 +615,10 @@ class SkipAccessibilityService : AccessibilityService() {
     private fun canInteract(): Boolean = powerManager?.isInteractive != false &&
             powerManager?.isDeviceIdleMode != true && keyguardManager?.isKeyguardLocked != true
 
-    private fun resetSession() {
+    private fun resetSession() { resetSession(false) }
+
+    private fun resetSession(preserveVisual: Boolean) {
+        if (!preserveVisual) visualFallback?.cancel()
         handler.removeCallbacks(scanRunnable)
         handler.removeCallbacks(watchdogRunnable)
         pendingGesture = null
@@ -565,20 +641,33 @@ class SkipAccessibilityService : AccessibilityService() {
     }
 
     private fun beginWindow(pkg: String, id: Int, className: CharSequence, now: Long) {
+        // 同一前台应用内的会话重开有上限。真机上广告层会持续派发窗口事件，会话被无限重开，
+        // 每次又重置嗅探期，导致扫描几乎不停：用户实测 5 小时 9743 个会话 / 37618 帧扫描。
+        // 上限内保持原行为（换 Activity、二次全屏照常识别），超限后不再重开，等真正换应用。
+        if (pkg == currentPackage && appSessionCount >= MAX_SESSIONS_PER_APP) return
+        if (pkg != currentPackage) appSessionCount = 0
+        appSessionCount++
         handler.removeCallbacks(scanRunnable)
         pendingGesture = null
         recycleNode(gestureTarget)
         gestureTarget = null
+        // 同一个应用、同一个窗口内的"会话重开"（真机上广告层反复派发窗口事件、Activity 类名来回变）
+        // 不得清空点击预算与冷却：否则 600ms 下限被绕过，同一控件会被毫秒级连珠炮点击，
+        // 第一次关掉广告之后的补点会点穿到刚露出来的下层内容。
+        // 换包或换窗口仍然完整重置，二次全屏（新窗口）不受影响。
+        val sameWindow = id != -1 && id == currentWindowId && pkg == currentPackage
         currentPackage = pkg
         currentWindowId = id
         currentWindowClassName = className
         appEnterTime = now
         lastScanTime = 0L
-        lastSkipTime = 0L
-        clickAttempts = 0
         consecutiveNoAdScans = 0
         hasSkippedCurrentWindow = false
-        restartBudget = MAX_RESTARTS_PER_WINDOW
+        if (!sameWindow) {
+            lastSkipTime = 0L
+            clickAttempts = 0
+            restartBudget = MAX_RESTARTS_PER_WINDOW
+        }
         // 注意：这里不重置 watchdogUntil，避免"看门狗→beginWindow→看门狗"的自持循环。
         // 由真实事件驱动的会话切换会在调用处显式 armWatchdog()。
         suspended = false
@@ -594,7 +683,8 @@ class SkipAccessibilityService : AccessibilityService() {
         try {
             if (!canInteract()) {
                 if (!suspended) diagRecord(R_SLEEP, currentPackage)
-                resetSession()
+                visualFallback?.pauseForSystem()
+                resetSession(visualFallback?.retainingSystemPause == true)
                 suspended = true
                 handler.removeCallbacks(scanRunnable)
                 // 熄屏/锁屏期间不扫描；但要留一个复查窗口，保证解锁后即使系统不再派发事件也能恢复。
@@ -605,11 +695,23 @@ class SkipAccessibilityService : AccessibilityService() {
             if (pkg != null && (IGNORED_PACKAGES.contains(pkg) || SYSTEM_SECURITY_PACKAGES.contains(pkg))) {
                 // 回到桌面/系统设置/安全中心即代表离开原应用，必须清除上一应用的会话，
                 // 否则残留的 hasSkippedCurrentWindow 会让下一次冷启动被视为"已跳过"而不再扫描。
-                if (pkg != currentPackage) resetSession()
+                // SystemUI/桌面事件可能迟于真实雷速根节点；首次进入尚未绑定节点会话也要保留启动依据。
+                // 只认真实前台，不因事件包名取消图像短窗；窗口与旧帧仍由后续安全检查处理。
+                val leisuForeground = observeVisualForeground()
+                if (pkg != currentPackage && !leisuForeground) {
+                    resetSession(visualFallback?.retainingSystemPause == true)
+                    observeVisualForeground()
+                }
                 diagCounters[C_IGNORED]++
                 // 白名单静默是刻意的，但用户必须能在诊断页看到"这个包被跳过了"，
                 // 否则"某个 App 不跳"和"服务坏了"长得一模一样。
-                if (diagCode[diagCursor] != R_IGNORED || diagPkg[diagCursor] != pkg) diagRecord(R_IGNORED, pkg)
+                // 但桌面/systemui 的内容变化事件是海量的（真机一次采集即 4 万+ 帧），
+                // 全写进 64 槽诊断环会把真正有用的会话与拒绝记录整段冲掉，
+                // 所以总数只进计数器，入环按时间节流。
+                if (SystemClock.elapsedRealtime() - lastIgnoredLoggedAt >= IGNORED_LOG_INTERVAL_MS) {
+                    lastIgnoredLoggedAt = SystemClock.elapsedRealtime()
+                    diagRecord(R_IGNORED, pkg)
+                }
                 // 回桌面后若系统不再派发新事件（长时间静止），必须有兜底才能发现下一次冷启动。
                 armWatchdog()
                 return
@@ -634,7 +736,9 @@ class SkipAccessibilityService : AccessibilityService() {
             }
             try {
                 val rootPkg = root.packageName?.toString() ?: run { armWatchdog(); return }
+                LeisuDiagnostics.observeRoot(rootPkg, root.windowId, now)
                 if (IGNORED_PACKAGES.contains(rootPkg) || SYSTEM_SECURITY_PACKAGES.contains(rootPkg)) {
+                    visualFallback?.foregroundChanged(rootPkg)
                     armWatchdog()
                     return
                 }
@@ -834,6 +938,7 @@ class SkipAccessibilityService : AccessibilityService() {
             return
         }
         lastScanTime = now
+        LeisuDiagnostics.observeRoot(currentPackage, root.windowId, now)
         root.getBoundsInScreen(windowRect)
         if (windowRect.isEmpty) {
             // 读不到窗口边界只代表这一帧的树不可用，不代表开屏结束，必须继续复查。
@@ -848,9 +953,11 @@ class SkipAccessibilityService : AccessibilityService() {
             visitBudget = MAX_SCAN_NODES
             searchBestSkipCandidate(root, 0)
             diagCounters[C_SCANS]++
+            if (currentPackage == LeisuVisualFallback.PACKAGE) LeisuDiagnostics.scanned()
             diagLastScanPkg = currentPackage
             diagLastScanClass = currentWindowClassName
             val target = bestCandidateNode
+            visualFallback?.nodeScan(currentPackage, root.windowId, target != null)
             if (target == null) {
                 // 目标消失只代表"这一帧没找到"，不代表整个开屏结束：
                 // 旧实现直接 finishWindow() 会把同一开屏内稍后出现的插屏广告一起锁死。
@@ -869,6 +976,7 @@ class SkipAccessibilityService : AccessibilityService() {
                 diagCounters[C_CANDIDATES]++
                 diagTargetId = target.viewIdResourceName
                 diagTargetText = (target.text ?: target.contentDescription)?.toString()
+                if (currentPackage == LeisuVisualFallback.PACKAGE) LeisuDiagnostics.candidate(diagTargetId, target.text ?: target.contentDescription)
                 // 诊断日志：使用局部变量测量，避免污染 tempNodeRect 影响后续判定。
                 if (DEBUG_LOG) {
                     val dbg = Rect()
@@ -1019,6 +1127,9 @@ class SkipAccessibilityService : AccessibilityService() {
         diagNearState = (if (node.isVisibleToUser) 1 else 0) or (if (node.isEnabled) 2 else 0) or
                 (if (node.isClickable) 4 else 0) or (if (node.isEditable) 8 else 0) or
                 (if (textHit) 16 else 0) or (if (descHit) 32 else 0)
+        if (currentPackage == LeisuVisualFallback.PACKAGE) {
+            LeisuDiagnostics.nearMiss(id, diagNearText, node.className, rect, windowRect, diagNearState, diagReject)
+        }
     }
 
     private fun isStrictSkipTarget(node: AccessibilityNodeInfo, rect: Rect): Boolean {
@@ -1031,7 +1142,14 @@ class SkipAccessibilityService : AccessibilityService() {
             diagReject = R_ZONE
             return false
         }
-        if (rect.width() > 220 * cachedDensity || rect.height() > 85 * cachedDensity) {
+        // 尺寸闸门：常规 220×85dp；另外放行「顶部带内的窄竖条」——
+        // 真机证据：com.jingdong.app.mall:id/b22 是 RelativeLayout(desc="跳过")，
+        // 216×300px 一直被 220×85dp 按高度拒掉，而它占屏仅 17%×10.8%，形状是角落按钮而非横幅。
+        // 这条只加不减：仍拒绝宽横幅与整屏容器。
+        val narrowTopStrip = inTopBand(rect) &&
+                rect.width() <= windowRect.width() * 0.25f && rect.height() <= windowRect.height() * 0.15f
+        val leisuSdmArea = isLeisuSdmArea(node, rect)
+        if (!narrowTopStrip && !leisuSdmArea && (rect.width() > 220 * cachedDensity || rect.height() > 85 * cachedDensity)) {
             diagReject = R_SIZE
             return false
         }
@@ -1045,22 +1163,33 @@ class SkipAccessibilityService : AccessibilityService() {
                 node.className?.contains("CountDown", true) == true
         val cleanLabel = matchCleanText(text, rect) || matchCleanText(desc, rect)
         // 先要有一点跳过迹象，才付出祖先链遍历的代价（一屏普通节点必须零向上回溯）。
+        // 分裂标签（"跳"+"过"）任何单项都看不出迹象，所以必须在这道闸门之前单独判一次，
+        // 且只在"什么都没命中"的分支里付子节点读取的代价。
+        var compositeHit = false
         if (!explicitAdLabel && !skipIdentityId && !countdownIdentity && !cleanLabel) {
-            diagReject = R_NO_SIGN
-            return false
+            compositeHit = matchesCompositeSkipLabel(node, rect)
+            if (!compositeHit) {
+                diagReject = R_NO_SIGN
+                return false
+            }
         }
         if (isControlShaped(node) || isInsideList(node)) {
             diagReject = R_LIST
             return false
         }
         val business = hasBusinessFeature(node)
-        val strongSkipId = skipIdentityId && id != null &&
-                (hasAdFeatureInEntry(id) || id.contains("splash_skip", true) || id.contains("ad_skip", true))
         if (business) {
             diagReject = R_BUSINESS
             return false
         }
-        if (strongSkipId) return true
+        // entry 名本身就是跳过标识时，id 即证据，不再要求广告容器或类名。
+        // 真机诊断证据：com.kuaishou.nebula:id/skip_text_hot_space（无文字的透明热区）
+        // 被"没有广告上下文证据"拒掉——SDK 不会在同一个 id 里既写 skip 又写 splash_ad。
+        // 播放器形态（skip_next / player_skip / music_skip）由 ID_BLACKLIST 在匹配前挡下；
+        // 引导页必须继续排除——这条规则绕过了 cleanLabel 分支里的引导页判定，所以在这里补上。
+        if (skipIdentityId && !isGuideWindow()) return true
+        // 分裂标签同样排除引导页；位置/尺寸/业务词/列表行/开关形态的守卫已在上面通过。
+        if (compositeHit && !isGuideWindow()) return true
         val inTopRight = inTopRight(rect, 0.65f, 0.2f)
         if (cleanLabel) {
             if (explicitAdLabel) return true
@@ -1103,6 +1232,13 @@ class SkipAccessibilityService : AccessibilityService() {
         return false
     }
 
+    /** 用户真机节点 332x336/1264x2780；仅此 SDK 的右上角可点击热区有尺寸例外。 */
+    private fun isLeisuSdmArea(node: AccessibilityNodeInfo, rect: Rect): Boolean =
+        currentPackage == LeisuVisualFallback.PACKAGE && node.viewIdResourceName == LEISU_SDM_SKIP_ID &&
+                node.className?.contentEquals("android.widget.FrameLayout") == true && node.isClickable &&
+                rect.top == windowRect.top && rect.right == windowRect.right &&
+                rect.width() <= windowRect.width() * 0.27f && rect.height() <= windowRect.height() * 0.13f
+
     private fun inTopRight(rect: Rect, x: Float, y: Float): Boolean =
             rect.centerX() >= windowRect.left + windowRect.width() * x &&
             rect.centerY() <= windowRect.top + windowRect.height() * y
@@ -1113,6 +1249,9 @@ class SkipAccessibilityService : AccessibilityService() {
         return centerY <= windowRect.top + windowRect.height() * 0.30f ||
                 centerY >= windowRect.top + windowRect.height() * 0.72f
     }
+
+    private fun inTopBand(rect: Rect): Boolean =
+            rect.centerY() <= windowRect.top + windowRect.height() * 0.30f
 
     private fun hasBusinessFeature(node: AccessibilityNodeInfo): Boolean {
         val id = node.viewIdResourceName
@@ -1153,8 +1292,30 @@ class SkipAccessibilityService : AccessibilityService() {
         return false
     }
 
+    /**
+     * 把 2~4 个直接子节点的文字拼起来判断是否构成一个跳过标签（"跳"+"过"、"跳过"+"5s"）。
+     * 只在已通过位置、尺寸、业务词、列表/开关、引导页守卫的小容器上调用，且复用同一个 StringBuilder。
+     */
+    private fun matchesCompositeSkipLabel(node: AccessibilityNodeInfo, rect: Rect): Boolean {
+        val count = node.childCount
+        if (count < 2 || count > 4) return false
+        compositeLabel.setLength(0)
+        for (i in 0 until count) {
+            val child = node.getChild(i) ?: continue
+            try {
+                val t = child.text
+                if (!t.isNullOrEmpty() && compositeLabel.length + t.length <= 12) compositeLabel.append(t)
+            } finally {
+                recycleNode(child)
+            }
+        }
+        if (compositeLabel.isEmpty()) return false
+        return matchCleanText(compositeLabel, rect)
+    }
+
     // 只接受短按钮标签及倒计时装饰；不创建清洗字符串或 Matcher，也不匹配 skipping/文案中的跳过。
     private fun matchCleanText(raw: CharSequence?, rect: Rect): Boolean {
+
         if (raw.isNullOrEmpty() || raw.length > 32) return false
         for (word in SKIP_TEXT_BLACKLIST) if (raw.contains(word, true)) return false
         if (raw == "✕" || raw == "×" || raw == "✖") {
@@ -1254,6 +1415,11 @@ class SkipAccessibilityService : AccessibilityService() {
             rememberTarget(node)
             return true
         }
+        // SDK 的语义点击失败后不点父容器、不补坐标；热区中心不等于圆环中心。
+        if (currentPackage == LeisuVisualFallback.PACKAGE && node.viewIdResourceName == LEISU_SDM_SKIP_ID) {
+            diagRecord(R_SDM_NODE_REJECT, currentPackage)
+            return false
+        }
         var parent = node.parent
         try {
             for (level in 0..2) {
@@ -1335,6 +1501,178 @@ class SkipAccessibilityService : AccessibilityService() {
         }
     }
 
+    fun reloadVisualMode() {
+        visualFallback?.reloadMode()
+    }
+
+    private fun observeVisualForeground(): Boolean {
+        val fallback = visualFallback ?: return false
+        if (!fallback.enabled) return false
+        val root = rootInActiveWindow ?: run { fallback.cancel(); return false }
+        return try {
+            val pkg = root.packageName?.toString()
+            if (pkg != null) LeisuDiagnostics.observeRoot(pkg, root.windowId, SystemClock.elapsedRealtime())
+            if (pkg == null) fallback.cancel() else fallback.foregroundChanged(pkg)
+            pkg == LeisuVisualFallback.PACKAGE
+        } finally { recycleNode(root) }
+    }
+
+    /** Re-read the foreground tree; budget exhaustion or any skip evidence forbids an image tap. */
+    fun visualWindowSafe(expectedWindow: Int, width: Int, height: Int): Boolean {
+        visualGateReason = R_VISUAL_BLOCKED
+        if (!isConnected || !canInteract() || hasSkippedCurrentWindow || pendingGesture != null ||
+            currentPackage != LeisuVisualFallback.PACKAGE || currentWindowId != expectedWindow) return false
+        val root = rootInActiveWindow ?: return false
+        return try {
+            if (root.packageName?.contentEquals(LeisuVisualFallback.PACKAGE) != true || root.windowId != expectedWindow) false
+            else {
+                root.getBoundsInScreen(visualNodeRect)
+                if (width > 0 && (visualNodeRect.left != 0 || visualNodeRect.top < 0 ||
+                    visualNodeRect.right != width || visualNodeRect.bottom > height ||
+                    visualNodeRect.height() < height * 0.85f)) false
+                else {
+                    visualVisitBudget = MAX_SCAN_NODES
+                    visualTreeFingerprint = -3750763034362895579L
+                    visualRejectedHint = false
+                    val safe = !hasVisualBlocker(root, 0, expectedWindow)
+                    if (safe && visualRejectedHint && visualHintFingerprint != visualTreeFingerprint) {
+                        visualHintFingerprint = visualTreeFingerprint
+                        diagRecord(R_VISUAL_REJECTED_HINT, LeisuVisualFallback.PACKAGE)
+                    }
+                    safe && visualLayersSafe(expectedWindow, width, height, false)
+                }
+            }
+        } catch (_: Exception) {
+            false
+        } finally {
+            recycleNode(root)
+        }
+    }
+
+    private fun hasVisualBlocker(node: AccessibilityNodeInfo, depth: Int, id: Int): Boolean {
+        if (depth > MAX_TRAVERSAL_DEPTH || visualVisitBudget-- <= 0) return true
+        if (node.windowId != id || node.packageName?.contentEquals(LeisuVisualFallback.PACKAGE) != true) return true
+        val text = node.text
+        val desc = node.contentDescription
+        val viewId = node.viewIdResourceName
+        var hint = viewId?.contains("skip", true) == true
+        for (keyword in TARGET_CLICK_KEYWORDS) {
+            if (text?.contains(keyword, true) == true || desc?.contains(keyword, true) == true) hint = true
+        }
+        node.getBoundsInScreen(visualNodeRect)
+        mixVisualText(text)
+        mixVisualText(desc)
+        mixVisualText(viewId)
+        mixVisualText(node.className)
+        mixVisualValue(node.childCount)
+        mixVisualValue(visualNodeRect.left)
+        mixVisualValue(visualNodeRect.top)
+        mixVisualValue(visualNodeRect.right)
+        mixVisualValue(visualNodeRect.bottom)
+        mixVisualValue((if (node.isVisibleToUser) 1 else 0) or
+                (if (node.isClickable) 2 else 0) or (if (node.isEnabled) 4 else 0))
+        val savedReject = diagReject
+        val target = isStrictSkipTarget(node, visualNodeRect)
+        diagReject = savedReject
+        if (target) return true
+        if (hint) visualRejectedHint = true
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: return true
+            try { if (hasVisualBlocker(child, depth + 1, id)) return true }
+            finally { recycleNode(child) }
+        }
+        return false
+    }
+
+    /** Window pixels must use screen origin, and no higher window may cover a possible tap. */
+    fun visualWindowCaptureSafe(id: Int, width: Int, height: Int): Boolean {
+        if (Build.VERSION.SDK_INT < 34 || !visualWindowSafe(id, 0, 0)) return false
+        return visualLayersSafe(id, width, height, true)
+    }
+
+    private fun visualLayersSafe(id: Int, width: Int, height: Int, windowOnly: Boolean): Boolean {
+        return try {
+            val visible = windows
+            if (visible.isEmpty()) return !windowOnly
+            var target: AccessibilityWindowInfo? = null
+            for (i in visible.indices) if (visible[i].id == id) target = visible[i]
+            val current = target ?: return false
+            if (current.type != AccessibilityWindowInfo.TYPE_APPLICATION || !current.isActive || !current.isFocused) return false
+            current.getBoundsInScreen(visualCaptureRect)
+            if (visualCaptureRect.isEmpty) return false
+            if (windowOnly && (visualCaptureRect.left != 0 || visualCaptureRect.top != 0 ||
+                width > 0 && (visualCaptureRect.width() != width || visualCaptureRect.height() != height))) return false
+            val screenWidth = if (width > 0) width else visualCaptureRect.right
+            visualCaptureRect.set(screenWidth * 530 / 632, screenWidth * 40 / 632, screenWidth, screenWidth * 185 / 632)
+            for (i in visible.indices) {
+                val other = visible[i]
+                if (other.id == id || other.layer < current.layer) continue
+                val covered = if (Build.VERSION.SDK_INT >= 30) {
+                    // Bounds can span several disjoint touch regions; the gap is not an overlay.
+                    other.getRegionInScreen(visualOverlayRegion)
+                    visualOverlayRegion.op(visualCaptureRect, Region.Op.INTERSECT)
+                } else {
+                    other.getBoundsInScreen(visualOverlayRect)
+                    visualOverlayRect.left < visualCaptureRect.right && visualOverlayRect.right > visualCaptureRect.left &&
+                            visualOverlayRect.top < visualCaptureRect.bottom && visualOverlayRect.bottom > visualCaptureRect.top
+                }
+                if (covered) {
+                    visualGateReason = R_VISUAL_OCCLUDED
+                    return false
+                }
+            }
+            true
+        } catch (_: Exception) { false }
+    }
+
+    private fun mixVisualValue(value: Int) {
+        visualTreeFingerprint = (visualTreeFingerprint xor value.toLong()) * 1099511628211L
+    }
+
+    private fun mixVisualText(value: CharSequence?) {
+        mixVisualValue(value?.length ?: -1)
+        if (value != null) for (i in 0 until value.length) mixVisualValue(value[i].code)
+    }
+
+    private val visualGestureCallback = object : GestureResultCallback() {
+        override fun onCompleted(gestureDescription: GestureDescription) {
+            if (pendingGesture === gestureDescription) pendingGesture = null
+        }
+        override fun onCancelled(gestureDescription: GestureDescription) {
+            if (pendingGesture === gestureDescription) pendingGesture = null
+            diagRecord(R_VISUAL_BLOCKED, LeisuVisualFallback.PACKAGE)
+        }
+    }
+
+    @JvmOverloads
+    fun visualClick(id: Int, width: Int, height: Int, x: Int, y: Int, fingerprint: Long, windowCapture: Boolean = false): Boolean {
+        if (windowCapture && !visualWindowCaptureSafe(id, width, height)) return false
+        if (!visualWindowSafe(id, width, height) || visualTreeFingerprint != fingerprint ||
+            x !in 1 until width || y !in 1 until height) return false
+        return try {
+            gesturePath.reset()
+            gesturePath.moveTo(x.toFloat(), y.toFloat())
+            val gesture = GestureDescription.Builder()
+                .addStroke(GestureDescription.StrokeDescription(gesturePath, 0, 50)).build()
+            pendingGesture = gesture
+            val accepted = dispatchGesture(gesture, visualGestureCallback, handler)
+            if (accepted) {
+                diagCounters[C_GESTURE_CLICKS]++
+                diagCounters[C_VISUAL_CLICKS]++
+                diagRecord(R_VISUAL_CLICK, LeisuVisualFallback.PACKAGE)
+                DiagStore.append("CLICK_VISUAL", LeisuVisualFallback.PACKAGE)
+                finishWindow()
+            } else {
+                pendingGesture = null
+                diagCounters[C_GESTURE_REJECTED]++
+            }
+            accepted
+        } catch (_: Exception) {
+            pendingGesture = null
+            false
+        }
+    }
+
     private fun copyNode(node: AccessibilityNodeInfo): AccessibilityNodeInfo {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) AccessibilityNodeInfo(node)
         else {
@@ -1389,7 +1727,10 @@ class SkipAccessibilityService : AccessibilityService() {
     override fun onDestroy() {
         DiagStore.append("DESTROY", null)
         resetSession()
+        visualFallback?.close()
+        visualFallback = null
         isConnected = false
+        LeisuDiagnostics.leave()
         instance = null
         super.onDestroy()
         Log.i(TAG, "无障碍服务已销毁")

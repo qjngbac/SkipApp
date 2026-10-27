@@ -1,10 +1,12 @@
 package com.antigravity.skipapp
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
@@ -42,8 +44,10 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        LeisuDiagnostics.leave()
         // 每次返回主界面时，重新检查并刷新无障碍服务状态
         updateServiceStatus()
+        updateVisualMode()
         statusHandler.removeCallbacks(statusRefresh)
         statusHandler.postDelayed(statusRefresh, 2000L)
     }
@@ -77,9 +81,43 @@ class MainActivity : Activity() {
             startActivity(Intent(this, DiagActivity::class.java))
         }
 
+        findViewById<View>(R.id.card_guide_visual)?.setOnClickListener {
+            if (Build.VERSION.SDK_INT < 30) {
+                Toast.makeText(this, "图像兜底需要 Android 11 或更高版本，普通跳过照常工作", Toast.LENGTH_LONG).show()
+            } else {
+                val preferences = LeisuVisualFallback.preferences(this)
+                val mode = preferences.getInt(LeisuVisualFallback.MODE, LeisuVisualFallback.DEFAULT_MODE)
+                AlertDialog.Builder(this)
+                    .setTitle("雷速图像兜底（实验）")
+                    .setSingleChoiceItems(arrayOf("关闭（恢复原流程）", "仅识别记录（建议先观察）", "识别后点击（实验）"), mode) { dialog, selected ->
+                        setVisualMode(selected)
+                        updateVisualMode()
+                        dialog.dismiss()
+                    }
+                    .setNegativeButton("返回", null)
+                    .show()
+            }
+        }
+
         findViewById<View>(R.id.card_repair_binding)?.setOnClickListener {
             openServiceDetailPage()
         }
+    }
+
+    private fun updateVisualMode() {
+        val mode = LeisuVisualFallback.preferences(this).getInt(LeisuVisualFallback.MODE, LeisuVisualFallback.DEFAULT_MODE)
+        val text = if (Build.VERSION.SDK_INT < 30) "需 Android 11+，普通跳过照常工作" else when (mode) {
+            LeisuVisualFallback.OBSERVE -> "仅识别记录 · 不发出图像点击"
+            LeisuVisualFallback.CLICK -> "识别后点击 · 仅雷速 · 实验功能"
+            else -> "已关闭 · 保持原来的节点跳过"
+        }
+        findViewById<TextView>(R.id.tv_visual_mode)?.text = text
+    }
+
+    private fun setVisualMode(mode: Int) {
+        LeisuVisualFallback.preferences(this).edit().putInt(LeisuVisualFallback.MODE, mode).apply()
+        if (mode == LeisuVisualFallback.OFF) LeisuDiagnostics.clearPreview()
+        SkipAccessibilityService.instance?.reloadVisualMode()
     }
 
     /**
