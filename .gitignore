@@ -37,3 +37,8 @@ CODE_AUDIT_REPORT.md
 SkipApp_问题清单与功能需求_2026-10-13.md
 修复与验证记录_2026-10-13.md
 tests/
+
+# Local Investigation Reports & Plans
+/docs/2026-*.md
+/docs/superpowers/
+/摇一摇广告排查记录与AI交接.md

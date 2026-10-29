@@ -317,7 +317,35 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="3dp"
                     android:lineSpacingMultiplier="1.2"
-                    android:text="点击此处直接跳转系统设置：建议开启【允许自启动】并将耗电管理设为【允许完全后台行为/不限制】，无需在多任务列表留存卡片，即可彻底防止系统休眠清理。"
+                    android:text="点击此处直接跳转系统设置：建议开启【允许自启动】并将耗电管理设为【允许完全后台行为/不限制】。部分手机仍可能清理服务。"
+                    android:textColor="@color/text_sub"
+                    android:textSize="12sp" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:id="@+id/card_guide_recent_lock"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="14dp"
+                android:background="?android:attr/selectableItemBackground"
+                android:clickable="true"
+                android:focusable="true"
+                android:orientation="vertical">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="🔒 经常被清理？点击设置最近任务锁定"
+                    android:textColor="@color/text_title"
+                    android:textSize="14sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="3dp"
+                    android:lineSpacingMultiplier="1.2"
+                    android:text="打开可锁定的卡片后，在系统最近任务中手动锁定。具体功能取决于手机系统。"
                     android:textColor="@color/text_sub"
                     android:textSize="12sp" />
             </LinearLayout>

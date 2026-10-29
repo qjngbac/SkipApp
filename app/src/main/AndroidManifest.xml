@@ -34,6 +34,15 @@
             android:excludeFromRecents="true"
             android:label="@string/diag_title" />
 
+        <!-- 用户主动打开后，可在系统最近任务中锁定的独立卡片。 -->
+        <activity
+            android:name=".RecentLockActivity"
+            android:exported="false"
+            android:excludeFromRecents="false"
+            android:enableOnBackInvokedCallback="false"
+            android:launchMode="singleTask"
+            android:taskAffinity="com.antigravity.skipapp.recent_lock" />
+
         <!--
           核心无障碍服务：
           1. directBootAware=true：重启/开机后即使未解锁锁屏，系统也能绑定唤醒服务，不掉权限；

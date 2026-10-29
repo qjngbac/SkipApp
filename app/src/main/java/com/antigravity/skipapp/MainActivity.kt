@@ -77,6 +77,10 @@ class MainActivity : Activity() {
             openBatteryOptimizationSettings()
         }
 
+        findViewById<View>(R.id.card_guide_recent_lock)?.setOnClickListener {
+            openRecentLockPage()
+        }
+
         findViewById<View>(R.id.card_guide_diag)?.setOnClickListener {
             startActivity(Intent(this, DiagActivity::class.java))
         }
@@ -161,6 +165,12 @@ class MainActivity : Activity() {
                 } catch (_: Exception) {}
             }
         }
+    }
+
+    private fun openRecentLockPage() {
+        val intent = Intent(this, RecentLockActivity::class.java)
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        startActivity(intent)
     }
 
     @Suppress("DEPRECATION")
