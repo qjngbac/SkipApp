@@ -3,8 +3,10 @@ package com.antigravity.skipapp
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.app.KeyguardManager
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.res.Configuration
 import android.graphics.Path
 import android.graphics.Rect
@@ -55,9 +57,8 @@ class SkipAccessibilityService : AccessibilityService() {
         // 看门狗复查窗口长度：仅覆盖"页面刚变动、系统尚未派发后续事件"的恢复期，
         // 到期即自行停止，保证空闲时绝不无限轮询。
         private const val WATCHDOG_WINDOW_MS = 12000L
-        // 无活跃会话时的看门狗间隔：仅用于发现"新的前台应用启动"，
-        // 这是"服务永不静默"的最后保证，因此不能停；但频率放长以兼顾功耗。
-        private const val WATCHDOG_IDLE_INTERVAL_MS = 5000L
+        private const val WATCHDOG_FOREGROUND_INTERVAL_MS = 5000L
+        private const val WATCHDOG_IDLE_INTERVAL_MS = 30000L
         private const val COOLDOWN_MS = 1500L
         // 白名单静默入诊断环的最小间隔：桌面/systemui 事件量极大，全记会冲掉有用记录。
         private const val IGNORED_LOG_INTERVAL_MS = 5000L
@@ -388,6 +389,18 @@ class SkipAccessibilityService : AccessibilityService() {
     // 拼合"分裂标签"用，复用同一个实例，避免热路径分配。
     private val compositeLabel = StringBuilder(16)
     private val handler = Handler(Looper.getMainLooper())
+    private var screenReceiverRegistered = false
+    private val screenStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (!isConnected) return
+            if (intent.action == Intent.ACTION_SCREEN_OFF || !canInteract()) {
+                suspendForSystem()
+            } else if (suspended) {
+                suspended = false
+                handler.post(watchdogRunnable)
+            }
+        }
+    }
     private var visualFallback: LeisuVisualFallback? = null
     private val visualNodeRect = Rect()
     private val visualCaptureRect = Rect()
@@ -407,10 +420,9 @@ class SkipAccessibilityService : AccessibilityService() {
     private val scanRunnable = object : Runnable {
         override fun run() {
             try {
-                if (!isConnected || !canInteract()) {
-                    if (isConnected) visualFallback?.pauseForSystem()
-                    resetSession(isConnected && visualFallback?.retainingSystemPause == true)
-                    suspended = true
+                if (!isConnected) return
+                if (!canInteract()) {
+                    suspendForSystem()
                     return
                 }
                 val now = SystemClock.elapsedRealtime()
@@ -472,9 +484,8 @@ class SkipAccessibilityService : AccessibilityService() {
         override fun run() {
             try {
                 if (!isConnected) return
-                // 熄屏/锁屏中不消耗复查窗口，只重新排队等待可交互。
                 if (!canInteract()) {
-                    scheduleWatchdog()
+                    suspendForSystem()
                     return
                 }
                 val now = SystemClock.elapsedRealtime()
@@ -523,16 +534,16 @@ class SkipAccessibilityService : AccessibilityService() {
 
     private fun scheduleWatchdog() {
         handler.removeCallbacks(watchdogRunnable)
-        if (!isConnected) return
+        if (!isConnected || suspended) return
         if (handler.hasCallbacks(scanRunnable)) return
         // 有活跃会话时只在短窗口内密集复查；无活跃会话时长期低频存活，
         // 唯一目的是发现"新的前台应用启动"，这是"永不静默"的最后一道保证。
         val hasActiveSession = currentPackage.isNotEmpty() && !hasSkippedCurrentWindow &&
                 SystemClock.elapsedRealtime() - appEnterTime <= SNIFF_WINDOW_MS
-        val interval = if (hasActiveSession || SystemClock.elapsedRealtime() < watchdogUntil) {
-            WATCHDOG_INTERVAL_MS
-        } else {
-            WATCHDOG_IDLE_INTERVAL_MS
+        val interval = when {
+            hasActiveSession || SystemClock.elapsedRealtime() < watchdogUntil -> WATCHDOG_INTERVAL_MS
+            currentPackage.isNotEmpty() -> WATCHDOG_FOREGROUND_INTERVAL_MS
+            else -> WATCHDOG_IDLE_INTERVAL_MS
         }
         handler.postDelayed(watchdogRunnable, interval)
     }
@@ -578,7 +589,23 @@ class SkipAccessibilityService : AccessibilityService() {
         isConnected = true
         instance = this
         if (Build.VERSION.SDK_INT >= 30) visualFallback = LeisuVisualFallback(this, handler)
+        if (!screenReceiverRegistered) {
+            registerReceiver(screenStateReceiver, IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_USER_PRESENT)
+                addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
+            })
+            screenReceiverRegistered = true
+        }
+        if (!canInteract()) suspendForSystem()
         Log.i(TAG, "无障碍服务已连接")
+    }
+
+    private fun stopWatchingScreenState() {
+        if (!screenReceiverRegistered) return
+        unregisterReceiver(screenStateReceiver)
+        screenReceiverRegistered = false
     }
 
     // 保留 Android 自带的未捕获异常处理器，主线程崩溃时让系统正常回收并重新绑定。
@@ -606,6 +633,10 @@ class SkipAccessibilityService : AccessibilityService() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         refreshScreenMetrics()
+        if (!canInteract()) {
+            suspendForSystem()
+            return
+        }
         // resetSession 会摘掉 scan 与看门狗两条队列并且清零 watchdogUntil：
         // 旋转/大小窗切换后若系统不再派发事件，这里不补兜底就是永久静默。
         resetSession()
@@ -614,6 +645,14 @@ class SkipAccessibilityService : AccessibilityService() {
 
     private fun canInteract(): Boolean = powerManager?.isInteractive != false &&
             powerManager?.isDeviceIdleMode != true && keyguardManager?.isKeyguardLocked != true
+
+    private fun suspendForSystem() {
+        if (suspended) return
+        diagRecord(R_SLEEP, currentPackage)
+        visualFallback?.pauseForSystem()
+        resetSession(visualFallback?.retainingSystemPause == true)
+        suspended = true
+    }
 
     private fun resetSession() { resetSession(false) }
 
@@ -679,18 +718,13 @@ class SkipAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (event == null) return
+        if (event == null || !isConnected) return
         try {
             if (!canInteract()) {
-                if (!suspended) diagRecord(R_SLEEP, currentPackage)
-                visualFallback?.pauseForSystem()
-                resetSession(visualFallback?.retainingSystemPause == true)
-                suspended = true
-                handler.removeCallbacks(scanRunnable)
-                // 熄屏/锁屏期间不扫描；但要留一个复查窗口，保证解锁后即使系统不再派发事件也能恢复。
-                armWatchdog()
+                suspendForSystem()
                 return
             }
+            suspended = false
             val pkg = event.packageName?.toString()
             if (pkg != null && (IGNORED_PACKAGES.contains(pkg) || SYSTEM_SECURITY_PACKAGES.contains(pkg))) {
                 // 回到桌面/系统设置/安全中心即代表离开原应用，必须清除上一应用的会话，
@@ -698,7 +732,7 @@ class SkipAccessibilityService : AccessibilityService() {
                 // SystemUI/桌面事件可能迟于真实雷速根节点；首次进入尚未绑定节点会话也要保留启动依据。
                 // 只认真实前台，不因事件包名取消图像短窗；窗口与旧帧仍由后续安全检查处理。
                 val leisuForeground = observeVisualForeground()
-                if (pkg != currentPackage && !leisuForeground) {
+                if (currentPackage.isNotEmpty() && pkg != currentPackage && !leisuForeground) {
                     resetSession(visualFallback?.retainingSystemPause == true)
                     observeVisualForeground()
                 }
@@ -713,13 +747,13 @@ class SkipAccessibilityService : AccessibilityService() {
                     diagRecord(R_IGNORED, pkg)
                 }
                 // 回桌面后若系统不再派发新事件（长时间静止），必须有兜底才能发现下一次冷启动。
-                armWatchdog()
+                scheduleWatchdog()
                 return
             }
             val windowEvent = event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
                     event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED
             val now = SystemClock.elapsedRealtime()
-            if (!windowEvent && pkg == currentPackage && !suspended) {
+            if (!windowEvent && pkg == currentPackage) {
                 if (hasSkippedCurrentWindow || now - appEnterTime > SNIFF_WINDOW_MS) {
                     if (!hasNewAdSource(event, now)) { armWatchdog(); return }
                     beginWindow(currentPackage, currentWindowId, currentWindowClassName, now)
@@ -776,7 +810,7 @@ class SkipAccessibilityService : AccessibilityService() {
                 // 只有上一个窗口已收束后的新窗口才重开。scanWindow 会把会话窗口重绑到当前根。
                 val windowDrift = root.windowId != currentWindowId
                 val newWindow = windowDrift && (hasSkippedCurrentWindow || currentPackage.isEmpty())
-                if (rootPkg != currentPackage || newWindow || classChanged || suspended) {
+                if (rootPkg != currentPackage || newWindow || classChanged) {
                     logD { "重开会话: $currentPackage -> $rootPkg (win=${root.windowId}, cls=$cls)" }
                     beginWindow(rootPkg, root.windowId, cls, now)
                     // 由真实事件驱动的会话切换：为看门狗续上复查窗口。
@@ -824,12 +858,13 @@ class SkipAccessibilityService : AccessibilityService() {
 
     private fun scheduleScan(delay: Long) {
         handler.removeCallbacks(scanRunnable)
-        if (isConnected && !hasSkippedCurrentWindow &&
+        if (!isConnected || suspended) return
+        if (!hasSkippedCurrentWindow &&
             SystemClock.elapsedRealtime() - appEnterTime <= SNIFF_WINDOW_MS) {
             // 常规扫描恢复接管，看门狗立即退位，避免两者同时轮询。
             handler.removeCallbacks(watchdogRunnable)
             handler.postDelayed(scanRunnable, delay.coerceAtLeast(100L))
-        } else if (isConnected) {
+        } else {
             // ⚠️ 本轮修复的第三个（架构级）致命点：
             // scheduleScan 的两个闸门（窗口已结束 / 超出嗅探期）一旦同时关闭，
             // 就再也没有任何路径能把扫描重新启动起来 —— 整个服务进入"永久静默"，
@@ -1705,6 +1740,10 @@ class SkipAccessibilityService : AccessibilityService() {
 
     override fun onInterrupt() {
         DiagStore.append("INTERRUPT", null)
+        if (!canInteract()) {
+            suspendForSystem()
+            return
+        }
         resetSession()
         armWatchdog()
         Log.i(TAG, "无障碍服务中断，已清除旧窗口状态")
@@ -1712,6 +1751,7 @@ class SkipAccessibilityService : AccessibilityService() {
 
     override fun onUnbind(intent: Intent?): Boolean {
         DiagStore.append("UNBIND", null)
+        stopWatchingScreenState()
         resetSession()
         isConnected = false
         instance = null
@@ -1721,11 +1761,13 @@ class SkipAccessibilityService : AccessibilityService() {
 
     override fun onRebind(intent: Intent?) {
         super.onRebind(intent)
-        onServiceConnected()
+        // 等系统的无障碍连接初始化完成，再由 onServiceConnected 标记已连接。
+        DiagStore.append("REBIND", null)
     }
 
     override fun onDestroy() {
         DiagStore.append("DESTROY", null)
+        stopWatchingScreenState()
         resetSession()
         visualFallback?.close()
         visualFallback = null
